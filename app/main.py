@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 import logging
 import os
 
-from app.database import get_db, init_db
+from app.database import get_db, init_db, SessionLocal
 from app.models import Transaction, TransactionStatus
 from app.schemas import (
     WebhookRequest,
@@ -17,7 +17,7 @@ from app.schemas import (
     TransactionResponse,
     HealthResponse
 )
-from app.tasks import process_transaction
+from app.tasks import process_transaction, celery_app
 
 # Configure logging
 logging.basicConfig(
@@ -40,8 +40,13 @@ async def startup_event():
     Initialize database on application startup.
     """
     logger.info("Initializing database...")
-    init_db()
-    logger.info("Database initialized successfully")
+    try:
+        init_db()
+        logger.info("Database initialized successfully")
+    except Exception as e:
+        logger.error(f"Database initialization failed: {str(e)}")
+        logger.error("Application will start but database operations may fail.")
+        logger.error("Please check DATABASE_URL environment variable.")
 
 
 @app.get("/", response_model=HealthResponse, tags=["Health"])
@@ -100,7 +105,10 @@ async def receive_webhook(
             # Still trigger processing task in case it failed before
             # The task itself will check if already processed
             if existing_transaction.status == TransactionStatus.PROCESSING:
-                process_transaction.delay(webhook_data.transaction_id)
+                try:
+                    process_transaction.delay(webhook_data.transaction_id)
+                except Exception as e:
+                    logger.warning(f"Could not trigger Celery task: {str(e)}")
             
             return WebhookResponse(status="accepted")
         
@@ -124,8 +132,43 @@ async def receive_webhook(
         )
         
         # Trigger background processing task
-        process_transaction.delay(webhook_data.transaction_id)
-        logger.info(f"Triggered background processing for: {webhook_data.transaction_id}")
+        try:
+            process_transaction.delay(webhook_data.transaction_id)
+            logger.info(f"Triggered background processing for: {webhook_data.transaction_id}")
+        except Exception as celery_error:
+            # Fallback: Process synchronously if Celery is not available
+            logger.warning(
+                f"Celery not available ({str(celery_error)}). "
+                f"Processing transaction {webhook_data.transaction_id} synchronously."
+            )
+            try:
+                # Process in background thread as fallback
+                import threading
+                def process_sync():
+                    import time
+                    time.sleep(30)
+                    # Update transaction status
+                    db_sync = SessionLocal()
+                    try:
+                        trans = db_sync.query(Transaction).filter(
+                            Transaction.transaction_id == webhook_data.transaction_id
+                        ).first()
+                        if trans and trans.status == TransactionStatus.PROCESSING:
+                            trans.status = TransactionStatus.PROCESSED
+                            trans.processed_at = datetime.now(timezone.utc)
+                            db_sync.commit()
+                            logger.info(f"Processed transaction {webhook_data.transaction_id} synchronously")
+                    except Exception as e:
+                        logger.error(f"Error in sync processing: {str(e)}")
+                        db_sync.rollback()
+                    finally:
+                        db_sync.close()
+                
+                thread = threading.Thread(target=process_sync, daemon=True)
+                thread.start()
+                logger.info(f"Started synchronous processing thread for: {webhook_data.transaction_id}")
+            except Exception as sync_error:
+                logger.error(f"Failed to process synchronously: {str(sync_error)}")
         
         return WebhookResponse(status="accepted")
         

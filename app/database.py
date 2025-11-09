@@ -5,12 +5,16 @@ from sqlalchemy import create_engine
 from sqlalchemy.ext.declarative import declarative_base
 from sqlalchemy.orm import sessionmaker
 import os
+import logging
 
 # Database URL from environment variable
-DATABASE_URL = os.getenv(
+# Render uses postgres:// but SQLAlchemy needs postgresql://
+raw_database_url = os.getenv(
     "DATABASE_URL",
     "postgresql://postgres:postgres@db:5432/webhook_db"
 )
+# Convert postgres:// to postgresql:// for SQLAlchemy compatibility
+DATABASE_URL = raw_database_url.replace("postgres://", "postgresql://", 1) if raw_database_url.startswith("postgres://") else raw_database_url
 
 # Create engine
 engine = create_engine(
@@ -46,5 +50,13 @@ def init_db():
     Initialize database tables.
     Call this on application startup.
     """
-    Base.metadata.create_all(bind=engine)
+    try:
+        Base.metadata.create_all(bind=engine)
+        logger = logging.getLogger(__name__)
+        logger.info(f"Database tables created successfully. Connection: {DATABASE_URL.split('@')[1] if '@' in DATABASE_URL else 'configured'}")
+    except Exception as e:
+        logger = logging.getLogger(__name__)
+        logger.error(f"Failed to initialize database: {str(e)}")
+        logger.error(f"Database URL: {DATABASE_URL.split('@')[0]}@***" if '@' in DATABASE_URL else "Not configured")
+        raise
 

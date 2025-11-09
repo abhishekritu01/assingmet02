@@ -41,10 +41,13 @@ celery_app.conf.update(
 )
 
 # Database connection for Celery worker
-DATABASE_URL = os.getenv(
+# Render uses postgres:// but SQLAlchemy needs postgresql://
+raw_database_url = os.getenv(
     "DATABASE_URL",
     "postgresql://postgres:postgres@db:5432/webhook_db"
 )
+# Convert postgres:// to postgresql:// for SQLAlchemy compatibility
+DATABASE_URL = raw_database_url.replace("postgres://", "postgresql://", 1) if raw_database_url.startswith("postgres://") else raw_database_url
 
 # Create a separate engine for Celery workers
 celery_engine = create_engine(DATABASE_URL, pool_pre_ping=True)
